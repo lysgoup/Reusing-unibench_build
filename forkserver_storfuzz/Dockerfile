@@ -65,6 +65,12 @@ RUN cd /StorFuzz && git apply /storfuzz.patch
 COPY Reusing-unibench_build/forkserver_storfuzz/storfuzz_sigint.patch /
 RUN cd /StorFuzz && git apply /storfuzz_sigint.patch
 
+# Every seed into the corpus, interesting or not: load_initial_inputs_forced in
+# place of load_initial_inputs, the only change (the two differ in that one
+# flag). Nothing else in the fuzzer is touched.
+COPY Reusing-unibench_build/forkserver_storfuzz/forkserver_storfuzz_forced.patch /
+RUN cd /StorFuzz && git apply /forkserver_storfuzz_forced.patch
+
 # unibench setup
 RUN git clone https://github.com/UNIFUZZ/unibench && \
     cd unibench && \

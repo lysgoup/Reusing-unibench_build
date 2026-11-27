@@ -53,6 +53,13 @@ RUN cd /StorFuzz && git apply /storfuzz_dryrun.patch && \
        fuzzers/storfuzz_fuzzbench_in_process/src/bin/storfuzz_fbconfig.rs && \
     git apply /storfuzz_fbconfig.patch
 
+# Every seed into the corpus, interesting or not: load_initial_inputs_forced in
+# place of load_initial_inputs, the only change (the two differ in that one
+# flag). Nothing else in the fuzzer is touched. On storfuzz_fbconfig.rs, the
+# binary this image runs, so after the copy and patch above.
+COPY Reusing-unibench_build/forkserver_storfuzz_fbconfig/forkserver_storfuzz_fbconfig_forced.patch /
+RUN cd /StorFuzz && git apply /forkserver_storfuzz_fbconfig_forced.patch
+
 # FuzzBench's build command (builder.Dockerfile), with --locked to hold the
 # crate's Cargo.lock and only this binary built.
 WORKDIR /StorFuzz/fuzzers/storfuzz_fuzzbench_in_process

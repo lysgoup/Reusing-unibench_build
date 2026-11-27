@@ -83,6 +83,12 @@ RUN cd /root/StorFuzz-LibAFL && git apply /forkserver_libafl_sigint.patch
 COPY Reusing-unibench_build/forkserver_libafl/forkserver_libafl_origin.patch /
 RUN cd /root/StorFuzz-LibAFL && git apply /forkserver_libafl_origin.patch
 
+# Patch 7: every seed into the corpus, interesting or not:
+# load_initial_inputs_forced in place of load_initial_inputs, the only change
+# (the two differ in that one flag). Nothing else in the fuzzer is touched.
+COPY Reusing-unibench_build/forkserver_libafl/forkserver_libafl_forced.patch /
+RUN cd /root/StorFuzz-LibAFL && git apply /forkserver_libafl_forced.patch
+
 # Patch Cargo.toml: add track_hit_feedbacks, sancov_cmplog, mimalloc
 RUN cd /root/StorFuzz-LibAFL/fuzzers/forkserver_libafl_cc && \
     sed -i 's|libafl = { path = "../../libafl/" }|libafl = { path = "../../libafl/", features = ["track_hit_feedbacks"] }|' Cargo.toml && \
