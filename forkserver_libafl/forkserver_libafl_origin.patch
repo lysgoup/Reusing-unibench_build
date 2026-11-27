@@ -29,7 +29,7 @@ index 9c51fae..fdffca9 100644
  [lib]
  name = "libforkserver_libafl_cc"
 diff --git a/fuzzers/forkserver_libafl_cc/src/main.rs b/fuzzers/forkserver_libafl_cc/src/main.rs
-index bf4c965..e43fc67 100644
+index bf4c965..2edc8ff 100644
 --- a/fuzzers/forkserver_libafl_cc/src/main.rs
 +++ b/fuzzers/forkserver_libafl_cc/src/main.rs
 @@ -28,6 +28,9 @@ use libafl_bolts::{
@@ -37,7 +37,7 @@ index bf4c965..e43fc67 100644
  use nix::sys::signal::Signal;
  
 +mod origin;
-+use origin::{OriginFeedback, OriginMutator, StageLabel};
++use origin::{OriginFeedback, StageLabel};
 +
  /// The commandline args this fuzzer accepts
  #[derive(Debug, Parser)]
@@ -58,19 +58,16 @@ index bf4c965..e43fc67 100644
      );
  
      // A feedback to choose if an input is a solution or not
-@@ -217,9 +223,13 @@ pub fn main() {
+@@ -217,9 +223,12 @@ pub fn main() {
      state.add_metadata(tokens);
  
      // Setup a mutational stage with a basic bytes mutator
--    let mutator =
--        StdScheduledMutator::with_max_stack_pow(havoc_mutations().merge(tokens_mutations()), 6);
++    // No OriginMutator: it assumes StdScheduledMutator's draws, so the mutator
++    // stays free to change (MOpt, say); a havoc find's Origin has no mutation
++    // names, only its stage and parent.
+     let mutator =
+         StdScheduledMutator::with_max_stack_pow(havoc_mutations().merge(tokens_mutations()), 6);
 -    let mut stages = tuple_list!(StdMutationalStage::new(mutator));
-+    // OriginMutator draws what StdScheduledMutator would and names the
-+    // mutations it applied, for the Origin of whatever they find.
-+    let mutator = OriginMutator::new(StdScheduledMutator::with_max_stack_pow(
-+        havoc_mutations().merge(tokens_mutations()),
-+        6,
-+    ));
 +    let mut stages = tuple_list!(StageLabel::new("havoc", StdMutationalStage::new(mutator)));
  
      fuzzer
