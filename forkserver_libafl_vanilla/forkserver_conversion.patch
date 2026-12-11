@@ -1,0 +1,769 @@
+diff --git a/fuzzers/fuzzbench/Cargo.toml b/fuzzers/fuzzbench/Cargo.toml
+index 6a10d0d1..081c3823 100644
+--- a/fuzzers/fuzzbench/Cargo.toml
++++ b/fuzzers/fuzzbench/Cargo.toml
+@@ -27,13 +27,19 @@ which = "6.0"
+ [dependencies]
+ libafl = { path = "../../libafl/" }
+ libafl_bolts = { path = "../../libafl_bolts/" }
+-libafl_targets = { path = "../../libafl_targets/", features = ["sancov_pcguard_hitcounts", "libfuzzer"] }
++libafl_targets = { path = "../../libafl_targets/", features = ["sancov_pcguard_hitcounts", "libfuzzer", "pointer_maps"] }
+ # TODO Include it only when building cc
+ libafl_cc = { path = "../../libafl_cc/" }
+ clap = { version = "4.0", features = ["default"] }
+-nix = { version = "0.29", features = ["fs"] }
++nix = { version = "0.29", features = ["fs", "signal"] }
+ mimalloc = { version = "*", default-features = false }
+ 
++# The target-side forkserver runtime (src/lib.rs), linked into targets by libafl_cc
+ [lib]
+ name = "fuzzbench"
+ crate-type = ["staticlib"]
++
++# The fuzzer (src/main.rs)
++[[bin]]
++name = "fuzzbench_forkserver"
++path = "src/main.rs"
+diff --git a/fuzzers/fuzzbench/src/bin/libafl_cc.rs b/fuzzers/fuzzbench/src/bin/libafl_cc.rs
+index 543ea434..68c1a25b 100644
+--- a/fuzzers/fuzzbench/src/bin/libafl_cc.rs
++++ b/fuzzers/fuzzbench/src/bin/libafl_cc.rs
+@@ -16,23 +16,42 @@ pub fn main() {
+ 
+         dir.pop();
+ 
+-        // Must be always present, even without --libafl. No trace-cmp: without
+-        // cmplog nothing reads the comparison hooks it would insert.
++        // Must be always present. No trace-cmp: without cmplog nothing reads
++        // the comparison hooks it would insert.
+         args.push("-fsanitize-coverage=trace-pc-guard".into());
+ 
++        // configure's toolchain queries (`$CC -print-prog-name=ld`,
++        // -print-search-dirs, ...) go to clang as they are, the way the
++        // in-process build passes every call without --libafl through:
++        // instrumented and linked against the forkserver runtime they would
++        // run a link instead and answer with its errors.
++        let query = args.iter().skip(1).any(|a| a.starts_with("-print-"));
++
+         // No AutoTokens pass: no libafl_token section, so autotokens() in
+         // lib.rs finds none (its section symbols are weak) and returns no
+         // tokens. The -x dictionary and the token mutations stay.
+         let mut cc = ClangWrapper::new();
+-
+-        if let Some(code) = cc
+-            .cpp(is_cpp)
++        cc.cpp(is_cpp)
+             // silence the compiler wrapper output, needed for some configure scripts.
+             .silence(true)
+-            // add arguments only if --libafl or --libafl-no-link are present
+-            .need_libafl_arg(true)
++            // Always instrument: the forkserver is started from .init_array
++            // (src/lib.rs), so every compiled binary must have the passes and
++            // the library; its __AFL_SHM_ID check keeps configure test
++            // programs running normally when no fuzzer is present.
++            .need_libafl_arg(query)
+             .parse_args(&args)
+-            .expect("Failed to parse the command line")
++            .expect("Failed to parse the command line");
++        if query && args.iter().any(|a| a == "-print-prog-name=ld") {
++            // parse_args consumes this one; hand it back to clang
++            cc.add_arg("-print-prog-name=ld");
++        }
++
++        if let Some(code) = cc
++            // Imitate afl-cc's compile definitions
++            .add_arg("-D__AFL_FUZZ_INIT()=int __afl_sharedmem_fuzzing = 1;extern unsigned int *__afl_fuzz_len;extern unsigned char *__afl_fuzz_ptr;unsigned char __afl_fuzz_alt[1048576];unsigned char *__afl_fuzz_alt_ptr = __afl_fuzz_alt;void libafl_start_forkserver(void)")
++            .add_arg("-D__AFL_FUZZ_TESTCASE_BUF=(__afl_fuzz_ptr ? __afl_fuzz_ptr : __afl_fuzz_alt_ptr)")
++            .add_arg("-D__AFL_FUZZ_TESTCASE_LEN=(__afl_fuzz_ptr ? *__afl_fuzz_len : (*__afl_fuzz_len = read(0, __afl_fuzz_alt_ptr, 1048576)) == 0xffffffff ? 0 : *__afl_fuzz_len)")
++            .add_arg("-D__AFL_INIT()=libafl_start_forkserver()")
+             .link_staticlib(&dir, "fuzzbench")
+             .run()
+             .expect("Failed to run the wrapped compiler")
+diff --git a/fuzzers/fuzzbench/src/lib.rs b/fuzzers/fuzzbench/src/lib.rs
+index 895dc32d..9d2c2c0d 100644
+--- a/fuzzers/fuzzbench/src/lib.rs
++++ b/fuzzers/fuzzbench/src/lib.rs
+@@ -1,385 +1,54 @@
+-//! A singlethreaded libfuzzer-like fuzzer that can auto-restart.
+-use mimalloc::MiMalloc;
+-#[global_allocator]
+-static GLOBAL: MiMalloc = MiMalloc;
++//! The target-side half: linked into every target by libafl_cc, it starts
++//! the forkserver before the target's own main runs.
++use libafl_targets::{__afl_map_size, map_shared_memory, start_forkserver, MAX_EDGES_FOUND};
++use nix::libc;
+ 
+-use core::{cell::RefCell, time::Duration};
+-#[cfg(unix)]
+-use std::os::unix::io::{AsRawFd, FromRawFd};
+-use std::{
+-    env,
+-    fs::{self, File, OpenOptions},
+-    io::{self, Read, Write},
+-    path::PathBuf,
+-    process,
+-};
+-
+-use clap::{Arg, Command};
+-use libafl::{
+-    corpus::{Corpus, InMemoryOnDiskCorpus, OnDiskCorpus},
+-    events::SimpleRestartingEventManager,
+-    executors::{inprocess::InProcessExecutor, ExitKind},
+-    feedback_or,
+-    feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback},
+-    fuzzer::{Fuzzer, StdFuzzer},
+-    inputs::{BytesInput, HasTargetBytes},
+-    monitors::{SimpleMonitor, OnDiskTOMLMonitor},
+-    mutators::{scheduled::havoc_mutations, tokens_mutations, StdMOptMutator, Tokens},
+-    observers::{CanTrack, HitcountsMapObserver, TimeObserver},
+-    schedulers::{
+-        powersched::PowerSchedule, IndexesLenTimeMinimizerScheduler, StdWeightedScheduler,
+-    },
+-    stages::{calibrate::CalibrationStage, power::StdPowerMutationalStage},
+-    state::{HasCorpus, StdState},
+-    Error, HasMetadata,
+-};
+-use libafl_bolts::{
+-    current_time,
+-    os::dup2,
+-    rands::StdRand,
+-    shmem::{ShMemProvider, StdShMemProvider},
+-    tuples::{tuple_list, Merge},
+-    AsSlice,
+-};
+-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+-use libafl_targets::autotokens;
+-use libafl_targets::{libfuzzer_initialize, libfuzzer_test_one_input, std_edges_map_observer};
+-#[cfg(unix)]
+-use nix::unistd::dup;
+-
+-/// The fuzzer main (as `no_mangle` C function)
++/// Called automatically before main() via .init_array, so targets without
++/// __AFL_INIT() (the unibench programs) also get a forkserver.
+ #[no_mangle]
+-pub extern "C" fn libafl_main() {
+-    // Registry the metadata types used in this fuzzer
+-    // Needed only on no_std
+-    // unsafe { RegistryBuilder::register::<Tokens>(); }
+-
+-    let res = match Command::new(env!("CARGO_PKG_NAME"))
+-        .version(env!("CARGO_PKG_VERSION"))
+-        .author("AFLplusplus team")
+-        .about("LibAFL-based fuzzer for Fuzzbench")
+-        .arg(
+-            Arg::new("out")
+-                .short('o')
+-                .long("output")
+-                .help("The directory to place finds in ('corpus')"),
+-        )
+-        .arg(
+-            Arg::new("in")
+-                .short('i')
+-                .long("input")
+-                .help("The directory to read initial inputs from ('seeds')"),
+-        )
+-        .arg(
+-            Arg::new("tokens")
+-                .short('x')
+-                .long("tokens")
+-                .help("A file to read tokens from, to be used during fuzzing"),
+-        )
+-        .arg(
+-            Arg::new("logfile")
+-                .short('l')
+-                .long("logfile")
+-                .help("Duplicates all output to this file")
+-                .default_value("libafl.log"),
+-        )
+-        .arg(
+-            Arg::new("timeout")
+-                .short('t')
+-                .long("timeout")
+-                .help("Timeout for each individual execution, in milliseconds")
+-                .default_value("1200"),
+-        )
+-        .arg(Arg::new("remaining"))
+-        .try_get_matches()
+-    {
+-        Ok(res) => res,
+-        Err(err) => {
+-            println!(
+-                "Syntax: {}, [-x dictionary] -o corpus_dir -i seed_dir\n{:?}",
+-                env::current_exe()
+-                    .unwrap_or_else(|_| "fuzzer".into())
+-                    .to_string_lossy(),
+-                err,
+-            );
+-            return;
+-        }
+-    };
+-
+-    println!(
+-        "Workdir: {:?}",
+-        env::current_dir().unwrap().to_string_lossy().to_string()
+-    );
+-
+-    if let Some(filenames) = res.get_many::<String>("remaining") {
+-        let filenames: Vec<&str> = filenames.map(String::as_str).collect();
+-        if !filenames.is_empty() {
+-            run_testcases(&filenames);
+-            return;
+-        }
+-    }
++#[link_section = ".init_array"]
++pub static FORKSERVER_INIT: extern "C" fn() = libafl_start_forkserver;
+ 
+-    // For fuzzbench, crashes and finds are inside the same `corpus` directory, in the "queue" and "crashes" subdir.
+-    let mut out_dir = PathBuf::from(
+-        res.get_one::<String>("out")
+-            .expect("The --output parameter is missing")
+-            .to_string(),
+-    );
+-    if fs::create_dir(&out_dir).is_err() {
+-        println!("Out dir at {:?} already exists.", &out_dir);
+-        if !out_dir.is_dir() {
+-            println!("Out dir at {:?} is not a valid directory!", &out_dir);
+-            return;
+-        }
+-    }
+-
+-    let stats_file = out_dir.clone().join("stats.toml");
+-
+-    let mut crashes = out_dir.clone();
+-    crashes.push("crashes");
+-    out_dir.push("queue");
+-
+-    let in_dir = PathBuf::from(
+-        res.get_one::<String>("in")
+-            .expect("The --input parameter is missing")
+-            .to_string(),
+-    );
+-    if !in_dir.is_dir() {
+-        println!("In dir at {:?} is not a valid directory!", &in_dir);
++#[no_mangle]
++pub extern "C" fn libafl_start_forkserver() {
++    // Only start the forkserver when the fuzzer has set up shared memory.
++    // This prevents configure/build-time test binaries from exiting with an error.
++    if std::env::var("__AFL_SHM_ID").is_err() {
+         return;
+     }
+-
+-    let tokens = res.get_one::<String>("tokens").map(PathBuf::from);
+-
+-    let logfile = PathBuf::from(res.get_one::<String>("logfile").unwrap().to_string());
+-
+-    let timeout = Duration::from_millis(
+-        res.get_one::<String>("timeout")
+-            .unwrap()
+-            .to_string()
+-            .parse()
+-            .expect("Could not parse timeout in milliseconds"),
+-    );
+-
+-    fuzz(out_dir, crashes, &in_dir, tokens, &logfile, timeout, &stats_file)
+-        .expect("An error occurred while fuzzing");
+-}
+-
+-fn run_testcases(filenames: &[&str]) {
+-    // The actual target run starts here.
+-    // Call LLVMFUzzerInitialize() if present.
+-    let args: Vec<String> = env::args().collect();
+-    if libfuzzer_initialize(&args) == -1 {
+-        println!("Warning: LLVMFuzzerInitialize failed with -1");
+-    }
+-
+-    println!(
+-        "You are not fuzzing, just executing {} testcases",
+-        filenames.len()
+-    );
+-    for fname in filenames {
+-        println!("Executing {fname}");
+-
+-        let mut file = File::open(fname).expect("No file found");
+-        let mut buffer = vec![];
+-        file.read_to_end(&mut buffer).expect("Buffer overflow");
+-
+-        libfuzzer_test_one_input(&buffer);
+-    }
+-}
+-
+-/// The actual fuzzer
+-#[allow(clippy::too_many_lines)]
+-fn fuzz(
+-    corpus_dir: PathBuf,
+-    objective_dir: PathBuf,
+-    seed_dir: &PathBuf,
+-    tokenfile: Option<PathBuf>,
+-    logfile: &PathBuf,
+-    timeout: Duration,
+-    stats_file: &PathBuf,
+-) -> Result<(), Error> {
+-    let log = RefCell::new(OpenOptions::new().append(true).create(true).open(logfile)?);
+-
+-    #[cfg(unix)]
+-    let mut stdout_cpy = unsafe {
+-        let new_fd = dup(io::stdout().as_raw_fd())?;
+-        File::from_raw_fd(new_fd)
+-    };
+-    #[cfg(unix)]
+-    let file_null = File::open("/dev/null")?;
+-
+-    // 'While the monitor are state, they are usually used in the broker - which is likely never restarted
+-    let monitor = OnDiskTOMLMonitor::new(
+-        stats_file,
+-        SimpleMonitor::with_user_monitor(
+-            |s| {
+-                #[cfg(unix)]
+-                writeln!(&mut stdout_cpy, "{s}").unwrap();
+-                #[cfg(windows)]
+-                println!("{s}");
+-                writeln!(log.borrow_mut(), "{:?} {s}", current_time()).unwrap();
+-            }
+-        )
+-    );
+-
+-    // We need a shared map to store our state before a crash.
+-    // This way, we are able to continue fuzzing afterwards.
+-    let mut shmem_provider = StdShMemProvider::new()?;
+-
+-    let (state, mut mgr) = match SimpleRestartingEventManager::launch(monitor, &mut shmem_provider)
+-    {
+-        // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
+-        Ok(res) => res,
+-        Err(err) => match err {
+-            Error::ShuttingDown => {
+-                return Ok(());
+-            }
+-            _ => {
+-                panic!("Failed to setup the restarter: {err}");
+-            }
+-        },
+-    };
+-
+-    // Create an observation channel using the coverage map
+-    // We don't use the hitcounts (see the Cargo.toml, we use pcguard_edges)
+-    let edges_observer =
+-        HitcountsMapObserver::new(unsafe { std_edges_map_observer("edges") }).track_indices();
+-
+-    // Create an observation channel to keep track of the execution time
+-    let time_observer = TimeObserver::new("time");
+-
+-    let map_feedback = MaxMapFeedback::new(&edges_observer);
+-
+-    let calibration = CalibrationStage::new(&map_feedback);
+-
+-    // Feedback to rate the interestingness of an input
+-    // This one is composed by two Feedbacks in OR
+-    let mut feedback = feedback_or!(
+-        // New maximization map feedback linked to the edges observer and the feedback state
+-        map_feedback,
+-        // Time feedback, this one does not need a feedback state
+-        TimeFeedback::new(&time_observer)
+-    );
+-
+-    // A feedback to choose if an input is a solution or not
+-    let mut objective = CrashFeedback::new();
+-
+-    // If not restarting, create a State from scratch
+-    let mut state = state.unwrap_or_else(|| {
+-        StdState::new(
+-            // RNG
+-            StdRand::new(),
+-            // Corpus that will be evolved, we keep it in memory for performance
+-            InMemoryOnDiskCorpus::new(&corpus_dir).unwrap(),
+-            // Corpus in which we store solutions (crashes in this example),
+-            // on disk so the user can get them after stopping the fuzzer
+-            OnDiskCorpus::new(objective_dir).unwrap(),
+-            // States of the feedbacks.
+-            // The feedbacks can report the data that should persist in the State.
+-            &mut feedback,
+-            // Same for objective feedbacks
+-            &mut objective,
+-        )
+-        .unwrap()
+-    });
+-
+-    println!("Let's fuzz :)");
+-
+-    // The actual target run starts here.
+-    // Call LLVMFUzzerInitialize() if present.
+-    let args: Vec<String> = env::args().collect();
+-    if libfuzzer_initialize(&args) == -1 {
+-        println!("Warning: LLVMFuzzerInitialize failed with -1");
+-    }
+-
+-    // Setup a MOPT mutator
+-    let mutator = StdMOptMutator::new(
+-        &mut state,
+-        havoc_mutations().merge(tokens_mutations()),
+-        7,
+-        5,
+-    )?;
+-
+-    let power = StdPowerMutationalStage::new(mutator);
+-
+-    // A minimization+queue policy to get testcasess from the corpus
+-    let scheduler = IndexesLenTimeMinimizerScheduler::new(
+-        &edges_observer,
+-        StdWeightedScheduler::with_schedule(&mut state, &edges_observer, Some(PowerSchedule::FAST)),
+-    );
+-
+-    // A fuzzer with feedbacks and a corpus scheduler
+-    let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
+-
+-    // The wrapped harness function, calling out to the LLVM-style harness
+-    let mut harness = |input: &BytesInput| {
+-        let target = input.target_bytes();
+-        let buf = target.as_slice();
+-        libfuzzer_test_one_input(buf);
+-        ExitKind::Ok
+-    };
+-
+-    // Create the executor for an in-process function with one observer for edge coverage and one for the execution time
+-    let mut executor = InProcessExecutor::with_timeout(
+-        &mut harness,
+-        tuple_list!(edges_observer, time_observer),
+-        &mut fuzzer,
+-        &mut state,
+-        &mut mgr,
+-        timeout,
+-    )?;
+-
+-    // The order of the stages matter!
+-    // No cmplog: no tracing or i2s stage (and, in libafl_cc and Cargo.toml, no
+-    // trace-cmp, CmpLogRtn or sancov_cmplog). Everything else is libafl_stats.
+-    let mut stages = tuple_list!(calibration, power);
+-
+-    // Read tokens
+-    if state.metadata_map().get::<Tokens>().is_none() {
+-        let mut toks = Tokens::default();
+-        if let Some(tokenfile) = tokenfile {
+-            toks.add_from_file(tokenfile)?;
+-        }
+-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+-        {
+-            toks += autotokens()?;
+-        }
+-
+-        if !toks.is_empty() {
+-            state.add_metadata(toks);
++    // Report the edges this binary actually has as its map size, so the
++    // fuzzer observes exactly that much, as libafl_vanilla's in-process
++    // edges map does (std_edges_map_observer is MAX_EDGES_FOUND long). The
++    // guard constructors have run by now (their .init_array entries have a
++    // priority; this one has none).
++    unsafe {
++        if MAX_EDGES_FOUND > 0 {
++            __afl_map_size = MAX_EDGES_FOUND;
+         }
+     }
++    // Die with the fuzzer. On SIGINT it _exits without dropping its
++    // ForkserverExecutor, so nothing kills this forkserver or the run in
++    // flight; a hanging input would then keep the campaign's log pipe, and
++    // the container with it, open long after the fuzzer has gone. Each run
++    // forked from here dies with the forkserver in turn (the setting does not
++    // survive fork, so the atfork handler sets it again).
++    unsafe {
++        die_with_parent();
++        libc::pthread_atfork(None, None, Some(die_with_parent));
++    }
++    // Map shared memory region for the edge coverage map
++    map_shared_memory();
++    // Start the forkserver
++    start_forkserver();
++}
+ 
+-    // In case the corpus is empty (on first run), reset
+-    if state.must_load_initial_inputs() {
+-        state
+-            .load_initial_inputs_forced(&mut fuzzer, &mut executor, &mut mgr, &[seed_dir.clone()])
+-            .unwrap_or_else(|_| {
+-                println!("Failed to load initial corpus at {:?}", &seed_dir);
+-                process::exit(0);
+-            });
+-        println!("We imported {} inputs from disk.", state.corpus().count());
+-    }
+-
+-    let signal_dir = corpus_dir.join("signal");
+-    std::fs::create_dir_all(&signal_dir).unwrap();
+-    std::fs::File::create(signal_dir.join("dryrun_finish")).unwrap();
+-
+-    // Remove target output (logs still survive)
+-    #[cfg(unix)]
+-    {
+-        let null_fd = file_null.as_raw_fd();
+-        dup2(null_fd, io::stdout().as_raw_fd())?;
+-        if std::env::var("LIBAFL_FUZZBENCH_DEBUG").is_err() {
+-            dup2(null_fd, io::stderr().as_raw_fd())?;
++extern "C" fn die_with_parent() {
++    unsafe {
++        let parent = libc::getppid();
++        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
++        // the parent may already be gone before the setting took effect
++        if libc::getppid() != parent {
++            libc::_exit(1);
+         }
+     }
+-    // reopen file to make sure we're at the end
+-    log.replace(OpenOptions::new().append(true).create(true).open(logfile)?);
+-
+-    fuzzer.fuzz_loop(&mut stages, &mut executor, &mut state, &mut mgr)?;
+-
+-    // Never reached
+-    Ok(())
+ }
+diff --git a/fuzzers/fuzzbench/src/lib.rs b/fuzzers/fuzzbench/src/main.rs
+similarity index 77%
+copy from fuzzers/fuzzbench/src/lib.rs
+copy to fuzzers/fuzzbench/src/main.rs
+index 895dc32d..e3cdf712 100644
+--- a/fuzzers/fuzzbench/src/lib.rs
++++ b/fuzzers/fuzzbench/src/main.rs
+@@ -1,4 +1,5 @@
+-//! A singlethreaded libfuzzer-like fuzzer that can auto-restart.
++//! A singlethreaded libfuzzer-like fuzzer that can auto-restart, driving the
++//! target through a forkserver instead of linking into it.
+ use mimalloc::MiMalloc;
+ #[global_allocator]
+ static GLOBAL: MiMalloc = MiMalloc;
+@@ -9,7 +10,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
+ use std::{
+     env,
+     fs::{self, File, OpenOptions},
+-    io::{self, Read, Write},
++    io::{self, Write},
+     path::PathBuf,
+     process,
+ };
+@@ -18,14 +19,14 @@ use clap::{Arg, Command};
+ use libafl::{
+     corpus::{Corpus, InMemoryOnDiskCorpus, OnDiskCorpus},
+     events::SimpleRestartingEventManager,
+-    executors::{inprocess::InProcessExecutor, ExitKind},
++    executors::{forkserver::ForkserverExecutor, HasObservers},
+     feedback_or,
+     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback},
+     fuzzer::{Fuzzer, StdFuzzer},
+-    inputs::{BytesInput, HasTargetBytes},
++    inputs::BytesInput,
+     monitors::{SimpleMonitor, OnDiskTOMLMonitor},
+     mutators::{scheduled::havoc_mutations, tokens_mutations, StdMOptMutator, Tokens},
+-    observers::{CanTrack, HitcountsMapObserver, TimeObserver},
++    observers::{CanTrack, HitcountsMapObserver, StdMapObserver, TimeObserver},
+     schedulers::{
+         powersched::PowerSchedule, IndexesLenTimeMinimizerScheduler, StdWeightedScheduler,
+     },
+@@ -37,19 +38,17 @@ use libafl_bolts::{
+     current_time,
+     os::dup2,
+     rands::StdRand,
+-    shmem::{ShMemProvider, StdShMemProvider},
+-    tuples::{tuple_list, Merge},
+-    AsSlice,
++    shmem::{ShMem, ShMemProvider, StdShMemProvider},
++    tuples::{tuple_list, Handled, Merge},
++    AsSliceMut, Truncate,
+ };
+-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+-use libafl_targets::autotokens;
+-use libafl_targets::{libfuzzer_initialize, libfuzzer_test_one_input, std_edges_map_observer};
++use libafl_targets::EDGES_MAP_SIZE_MAX;
++use nix::sys::signal::Signal;
+ #[cfg(unix)]
+ use nix::unistd::dup;
+ 
+-/// The fuzzer main (as `no_mangle` C function)
+-#[no_mangle]
+-pub extern "C" fn libafl_main() {
++/// The fuzzer main
++pub fn main() {
+     // Registry the metadata types used in this fuzzer
+     // Needed only on no_std
+     // unsafe { RegistryBuilder::register::<Tokens>(); }
+@@ -57,7 +56,7 @@ pub extern "C" fn libafl_main() {
+     let res = match Command::new(env!("CARGO_PKG_NAME"))
+         .version(env!("CARGO_PKG_VERSION"))
+         .author("AFLplusplus team")
+-        .about("LibAFL-based fuzzer for Fuzzbench")
++        .about("LibAFL-based fuzzer for Fuzzbench, forkserver edition")
+         .arg(
+             Arg::new("out")
+                 .short('o')
+@@ -90,13 +89,19 @@ pub extern "C" fn libafl_main() {
+                 .help("Timeout for each individual execution, in milliseconds")
+                 .default_value("1200"),
+         )
+-        .arg(Arg::new("remaining"))
++        .arg(
++            Arg::new("target")
++                .help("The target command line after --, with @@ for the input file (stdin without it)")
++                .num_args(1..)
++                .last(true)
++                .required(true),
++        )
+         .try_get_matches()
+     {
+         Ok(res) => res,
+         Err(err) => {
+             println!(
+-                "Syntax: {}, [-x dictionary] -o corpus_dir -i seed_dir\n{:?}",
++                "Syntax: {}, [-x dictionary] -o corpus_dir -i seed_dir -- target [args]\n{:?}",
+                 env::current_exe()
+                     .unwrap_or_else(|_| "fuzzer".into())
+                     .to_string_lossy(),
+@@ -111,14 +116,6 @@ pub extern "C" fn libafl_main() {
+         env::current_dir().unwrap().to_string_lossy().to_string()
+     );
+ 
+-    if let Some(filenames) = res.get_many::<String>("remaining") {
+-        let filenames: Vec<&str> = filenames.map(String::as_str).collect();
+-        if !filenames.is_empty() {
+-            run_testcases(&filenames);
+-            return;
+-        }
+-    }
+-
+     // For fuzzbench, crashes and finds are inside the same `corpus` directory, in the "queue" and "crashes" subdir.
+     let mut out_dir = PathBuf::from(
+         res.get_one::<String>("out")
+@@ -161,31 +158,10 @@ pub extern "C" fn libafl_main() {
+             .expect("Could not parse timeout in milliseconds"),
+     );
+ 
+-    fuzz(out_dir, crashes, &in_dir, tokens, &logfile, timeout, &stats_file)
+-        .expect("An error occurred while fuzzing");
+-}
+-
+-fn run_testcases(filenames: &[&str]) {
+-    // The actual target run starts here.
+-    // Call LLVMFUzzerInitialize() if present.
+-    let args: Vec<String> = env::args().collect();
+-    if libfuzzer_initialize(&args) == -1 {
+-        println!("Warning: LLVMFuzzerInitialize failed with -1");
+-    }
+-
+-    println!(
+-        "You are not fuzzing, just executing {} testcases",
+-        filenames.len()
+-    );
+-    for fname in filenames {
+-        println!("Executing {fname}");
++    let target: Vec<String> = res.get_many::<String>("target").unwrap().cloned().collect();
+ 
+-        let mut file = File::open(fname).expect("No file found");
+-        let mut buffer = vec![];
+-        file.read_to_end(&mut buffer).expect("Buffer overflow");
+-
+-        libfuzzer_test_one_input(&buffer);
+-    }
++    fuzz(out_dir, crashes, &in_dir, tokens, &logfile, timeout, &stats_file, &target)
++        .expect("An error occurred while fuzzing");
+ }
+ 
+ /// The actual fuzzer
+@@ -198,6 +174,7 @@ fn fuzz(
+     logfile: &PathBuf,
+     timeout: Duration,
+     stats_file: &PathBuf,
++    target: &[String],
+ ) -> Result<(), Error> {
+     let log = RefCell::new(OpenOptions::new().append(true).create(true).open(logfile)?);
+ 
+@@ -241,10 +218,17 @@ fn fuzz(
+         },
+     };
+ 
+-    // Create an observation channel using the coverage map
+-    // We don't use the hitcounts (see the Cargo.toml, we use pcguard_edges)
+-    let edges_observer =
+-        HitcountsMapObserver::new(unsafe { std_edges_map_observer("edges") }).track_indices();
++    // Create an observation channel using the coverage map, shared with the
++    // forkserver: the target maps it from __AFL_SHM_ID (libafl_targets'
++    // map_shared_memory, see lib.rs). EDGES_MAP_SIZE_MAX long, the bound the
++    // target's edge ids stay under; the target reports how many it has and
++    // the observer is cut to that below.
++    let mut shmem = shmem_provider.new_shmem(EDGES_MAP_SIZE_MAX)?;
++    shmem.write_to_env("__AFL_SHM_ID")?;
++    let shmem_buf = shmem.as_slice_mut();
++    let edges_observer = unsafe {
++        HitcountsMapObserver::new(StdMapObserver::new("edges", shmem_buf)).track_indices()
++    };
+ 
+     // Create an observation channel to keep track of the execution time
+     let time_observer = TimeObserver::new("time");
+@@ -271,7 +255,7 @@ fn fuzz(
+             // RNG
+             StdRand::new(),
+             // Corpus that will be evolved, we keep it in memory for performance
+-            InMemoryOnDiskCorpus::new(&corpus_dir).unwrap(),
++            InMemoryOnDiskCorpus::<BytesInput>::new(&corpus_dir).unwrap(),
+             // Corpus in which we store solutions (crashes in this example),
+             // on disk so the user can get them after stopping the fuzzer
+             OnDiskCorpus::new(objective_dir).unwrap(),
+@@ -286,13 +270,6 @@ fn fuzz(
+ 
+     println!("Let's fuzz :)");
+ 
+-    // The actual target run starts here.
+-    // Call LLVMFUzzerInitialize() if present.
+-    let args: Vec<String> = env::args().collect();
+-    if libfuzzer_initialize(&args) == -1 {
+-        println!("Warning: LLVMFuzzerInitialize failed with -1");
+-    }
+-
+     // Setup a MOPT mutator
+     let mutator = StdMOptMutator::new(
+         &mut state,
+@@ -312,23 +289,24 @@ fn fuzz(
+     // A fuzzer with feedbacks and a corpus scheduler
+     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
+ 
+-    // The wrapped harness function, calling out to the LLVM-style harness
+-    let mut harness = |input: &BytesInput| {
+-        let target = input.target_bytes();
+-        let buf = target.as_slice();
+-        libfuzzer_test_one_input(buf);
+-        ExitKind::Ok
+-    };
+-
+-    // Create the executor for an in-process function with one observer for edge coverage and one for the execution time
+-    let mut executor = InProcessExecutor::with_timeout(
+-        &mut harness,
+-        tuple_list!(edges_observer, time_observer),
+-        &mut fuzzer,
+-        &mut state,
+-        &mut mgr,
+-        timeout,
+-    )?;
++    let observer_handle = edges_observer.handle();
++
++    // Create the executor for the forkserver with one observer for edge coverage and one for the execution time.
++    // No autotokens(): the dictionary is the -x file only, as in-process.
++    let mut executor = ForkserverExecutor::builder()
++        .shmem_provider(&mut shmem_provider)
++        .parse_afl_cmdline(target)
++        .coverage_map_size(EDGES_MAP_SIZE_MAX)
++        .timeout(timeout)
++        .kill_signal(Signal::SIGKILL)
++        .build(tuple_list!(edges_observer, time_observer))?;
++
++    // The target reports its own map size; observe only that much
++    if let Some(dynamic_map_size) = executor.coverage_map_size() {
++        executor.observers_mut()[&observer_handle]
++            .as_mut()
++            .truncate(dynamic_map_size);
++    }
+ 
+     // The order of the stages matter!
+     // No cmplog: no tracing or i2s stage (and, in libafl_cc and Cargo.toml, no
+@@ -341,10 +319,6 @@ fn fuzz(
+         if let Some(tokenfile) = tokenfile {
+             toks.add_from_file(tokenfile)?;
+         }
+-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+-        {
+-            toks += autotokens()?;
+-        }
+ 
+         if !toks.is_empty() {
+             state.add_metadata(toks);
