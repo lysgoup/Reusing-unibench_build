@@ -53,6 +53,22 @@ mkdir -p "$OUTPUT_DIR"
 [ -f "$TARGET_BINARY" ] || { echo "Target binary not found: $TARGET_BINARY"; exit 1; }
 [ -d "$SEED_DIR" ]      || { echo "Seed dir not found: $SEED_DIR"; exit 1; }
 
+# FuzzBench removes every seed over 1 MiB before the fuzzer starts
+# (experiment/runner.py, CORPUS_ELEMENT_BYTES_LIMIT), so libafl_vanilla there
+# never ran one; the ForkserverExecutor here would run it cut to 1 MiB
+# instead. Drop them, and empty files too (the executor would pad those to
+# one byte; the FuzzBench corpora have none). A filtered copy, so the mounted
+# seed directory stays as it is; subdirectories are kept.
+FILTERED_SEED_DIR=/tmp/seed_filtered
+rm -rf "$FILTERED_SEED_DIR"
+mkdir -p "$FILTERED_SEED_DIR"
+(cd "$SEED_DIR" && find . -type f -size +0 ! -size +1048576c -print0 | tar --null -T - -cf -) \
+    | (cd "$FILTERED_SEED_DIR" && tar xf -)
+N_ALL=$(find "$SEED_DIR" -type f | wc -l)
+N_KEPT=$(find "$FILTERED_SEED_DIR" -type f | wc -l)
+echo "[forkserver_libafl_vanilla] Seeds kept $N_KEPT of $N_ALL in $SEED_DIR (dropped empty and > 1 MiB)"
+SEED_DIR="$FILTERED_SEED_DIR"
+
 # Convert ARGS_STR to array
 eval "TARGET_ARGS=($ARGS_STR)"
 
